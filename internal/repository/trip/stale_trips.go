@@ -65,3 +65,20 @@ func (r *Repository) FindStaleTrips(
 
 	return trips, nil
 }
+
+// IsTripStillStale checks the committed state immediately before a Push request.
+func (r *Repository) IsTripStillStale(ctx context.Context, selected domain.StaleTrip, staleAfter time.Duration) (bool, error) {
+	if staleAfter <= 0 {
+		return false, fmt.Errorf("staleAfter must be positive")
+	}
+	const query = `SELECT EXISTS (
+		SELECT 1 FROM trips
+		WHERE id = $1 AND driver_id = $2 AND status = 'active'
+		AND COALESCE(last_position_at, started_at) < NOW() - ($3::double precision * INTERVAL '1 second')
+	)`
+	var stale bool
+	if err := r.pool.QueryRow(ctx, query, selected.ID, selected.DriverID, staleAfter.Seconds()).Scan(&stale); err != nil {
+		return false, fmt.Errorf("check stale trip: %w", err)
+	}
+	return stale, nil
+}

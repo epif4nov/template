@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,7 +46,16 @@ func run() error {
 	}
 	// Reuse one shutdown deadline for HTTP and telemetry.
 	var shutdownDeadline time.Time
+	var shutdownStage atomic.Value
+	shutdownStage.Store("startup")
+	var watchdog *time.Timer
 	defer func() {
+		if watchdog != nil {
+			watchdog.Stop()
+		}
+	}()
+	defer func() {
+		shutdownStage.Store("telemetry")
 		if shutdownDeadline.IsZero() {
 			shutdownDeadline = time.Now().Add(cfg.ShutdownTimeout)
 		}
@@ -60,7 +70,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
-	defer app.Close()
+	defer func() { shutdownStage.Store("resources"); app.Close() }()
 	// Настраиваем HTTP-сервер.
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -102,6 +112,11 @@ func run() error {
 
 	// Один дедлайн для всех компонентов.
 	shutdownDeadline = time.Now().Add(cfg.ShutdownTimeout)
+	shutdownStage.Store("HTTP server")
+	watchdog = time.AfterFunc(cfg.ShutdownTimeout, func() {
+		logger.Error("shutdown deadline exceeded; forcing exit", "component", shutdownStage.Load())
+		os.Exit(1)
+	})
 
 	shutdownCtx, cancelShutdown := context.WithDeadline(
 		context.Background(),
@@ -118,6 +133,7 @@ func run() error {
 	}
 
 	// Затем останавливаем сканер, очередь и воркеров.
+	shutdownStage.Store("position service")
 	if err := app.Shutdown(shutdownCtx); err != nil {
 		shutdownErr = errors.Join(
 			shutdownErr,

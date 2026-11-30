@@ -68,7 +68,7 @@ func TestPoolWorkerLimit(t *testing.T) {
 		}
 	})
 
-	pool, err := NewPool(q, sender, testLogger(), 3, 5*time.Second)
+	pool, err := NewPool(q, sender, alwaysStale{}, testLogger(), 3, time.Minute, 5*time.Second, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestPoolSkipsCancelledTask(t *testing.T) {
 		return nil
 	})
 
-	pool, err := NewPool(q, sender, testLogger(), 1, 5*time.Second)
+	pool, err := NewPool(q, sender, alwaysStale{}, testLogger(), 1, time.Minute, 5*time.Second, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestPoolContinuesAfterPushError(t *testing.T) {
 		return nil
 	})
 
-	pool, err := NewPool(q, sender, testLogger(), 1, time.Second)
+	pool, err := NewPool(q, sender, alwaysStale{}, testLogger(), 1, time.Minute, time.Second, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

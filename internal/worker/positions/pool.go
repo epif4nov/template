@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/epif4nov/template/internal/domain/trip"
 	"github.com/epif4nov/template/internal/infra/telemetry"
 )
 
@@ -22,9 +23,16 @@ type pushSender interface {
 	) error
 }
 
+type staleChecker interface {
+	IsTripStillStale(context.Context, trip.StaleTrip, time.Duration) (bool, error)
+}
+
 type Pool struct {
 	queue          *Queue
 	sender         pushSender
+	checker        staleChecker
+	staleAfter     time.Duration
+	queryTimeout   time.Duration
 	logger         *slog.Logger
 	workers        int
 	requestTimeout time.Duration
@@ -38,20 +46,23 @@ type Pool struct {
 func NewPool(
 	queue *Queue,
 	sender pushSender,
+	checker staleChecker,
 	logger *slog.Logger,
 	workers int,
+	staleAfter time.Duration,
 	requestTimeout time.Duration,
+	queryTimeout time.Duration,
 ) (*Pool, error) {
-	if queue == nil || sender == nil {
-		return nil, fmt.Errorf("queue and sender are required")
+	if queue == nil || sender == nil || checker == nil {
+		return nil, fmt.Errorf("queue, sender and checker are required")
 	}
 
 	if workers <= 0 {
 		return nil, fmt.Errorf("workers must be positive")
 	}
 
-	if requestTimeout <= 0 {
-		return nil, fmt.Errorf("request timeout must be positive")
+	if requestTimeout <= 0 || queryTimeout <= 0 || staleAfter <= 0 {
+		return nil, fmt.Errorf("pool durations must be positive")
 	}
 
 	if logger == nil {
@@ -61,6 +72,9 @@ func NewPool(
 	return &Pool{
 		queue:          queue,
 		sender:         sender,
+		checker:        checker,
+		staleAfter:     staleAfter,
+		queryTimeout:   queryTimeout,
 		logger:         logger,
 		workers:        workers,
 		requestTimeout: requestTimeout,
@@ -126,16 +140,31 @@ func (p *Pool) process(
 		defer p.signals.WorkerActive(ctx, -1)
 	}
 
-	// Ограничиваем время одного обращения к Push Service.
-	requestCtx, cancel := context.WithTimeout(
-		ctx,
-		p.requestTimeout,
-	)
-	defer cancel()
-	if !p.queue.Register(task, cancel) {
+	// Register before checking the database so a saved position cancels
+	// both the check and the subsequent Push request.
+	taskCtx, cancelTask := context.WithCancel(ctx)
+	defer cancelTask()
+	if !p.queue.Register(task, cancelTask) {
 		if p.signals != nil {
 			p.signals.RequestDropped(ctx)
 		}
+		return
+	}
+	checkCtx, cancelCheck := context.WithTimeout(taskCtx, p.queryTimeout)
+	stale, checkErr := p.checker.IsTripStillStale(checkCtx, task.Trip, p.staleAfter)
+	cancelCheck()
+	if checkErr != nil {
+		if taskCtx.Err() == nil {
+			p.logger.Warn("check stale trip failed", "trip_id", task.Trip.ID, "error", checkErr)
+		}
+		return
+	}
+	if !stale || taskCtx.Err() != nil {
+		return
+	}
+	requestCtx, cancel := context.WithTimeout(taskCtx, p.requestTimeout)
+	defer cancel()
+	if requestCtx.Err() != nil {
 		return
 	}
 
