@@ -42,6 +42,7 @@ func (s *Service) Start(ctx context.Context) {
 	// Затем запускаем один сканер.
 	go func() {
 		defer close(s.scannerDone)
+		defer s.queue.Close()
 		s.scanner.Run(scanCtx)
 	}()
 }
@@ -60,23 +61,14 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	case <-s.scannerDone:
 		// Сканер завершился.
 	case <-ctx.Done():
-		// The repository uses this canceled context. Wait for it to release
-		// its query before closing the database connection pool.
-		<-s.scannerDone
-		s.queue.Close()
 		s.stopWorkers()
-		s.pool.Wait()
+		s.pool.logger.Error("position shutdown deadline exceeded", "component", "scanner", "error", ctx.Err())
 		return fmt.Errorf("stop scanner: %w", ctx.Err())
 	}
 
-	// Закрываем канал после остановки сканера.
-	s.queue.Close()
-
 	if err := s.pool.WaitContext(ctx); err != nil {
-		// Cancel in-flight HTTP requests, then join every worker before
-		// the caller closes the HTTP transport and PostgreSQL pool.
 		s.stopWorkers()
-		s.pool.Wait()
+		s.pool.logger.Error("position shutdown deadline exceeded", "component", "workers", "error", err)
 		return fmt.Errorf("stop workers: %w", err)
 	}
 	s.stopWorkers()

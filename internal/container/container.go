@@ -149,9 +149,12 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 	workerPool, err := workerpositions.NewPool(
 		positionQueue,
 		pushGateway,
+		repo,
 		logger,
 		cfg.PositionWorkers,
+		cfg.PositionStaleAfter,
 		cfg.PushRequestTimeout,
+		cfg.DatabaseQueryTimeout,
 	)
 	if err != nil {
 		pushGateway.Close()

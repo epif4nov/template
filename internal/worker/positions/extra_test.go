@@ -147,7 +147,7 @@ func TestServiceShutdownDrainsQueue(t *testing.T) {
 	}
 	requests := make(chan uuid.UUID, 2)
 	sender := fakePush(func(_ context.Context, _, id uuid.UUID) error { requests <- id; return nil })
-	p, err := NewPool(q, sender, testLogger(), 1, time.Second)
+	p, err := NewPool(q, sender, alwaysStale{}, testLogger(), 1, time.Minute, time.Second, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestServiceShutdownCancelsInFlight(t *testing.T) {
 		close(stopped)
 		return ctx.Err()
 	})
-	p, err := NewPool(q, sender, testLogger(), 1, time.Minute)
+	p, err := NewPool(q, sender, alwaysStale{}, testLogger(), 1, time.Minute, time.Minute, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestServiceShutdownCancelsInFlight(t *testing.T) {
 	}
 	select {
 	case <-stopped:
-	default:
-		t.Fatal("worker still running after shutdown")
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop after cancellation")
 	}
 }

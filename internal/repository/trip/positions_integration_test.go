@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/epif4nov/template/internal/domain/trip"
 	"github.com/epif4nov/template/internal/infra/postgres/transaction"
 	repository "github.com/epif4nov/template/internal/repository/trip"
 	"github.com/epif4nov/template/internal/usecase/trip/positions/save"
@@ -49,11 +50,20 @@ func TestPositionStorageAndStaleSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := map[uuid.UUID]bool{}
+	var oldSnapshot trip.StaleTrip
 	for _, value := range selected {
 		found[value.ID] = true
+		if value.ID == old.ID {
+			oldSnapshot = value
+		}
 	}
 	if !found[old.ID] || found[fresh.ID] || found[completed.ID] {
 		t.Fatalf("incorrect stale selection: old=%v fresh=%v completed=%v", found[old.ID], found[fresh.ID], found[completed.ID])
+	}
+
+	stillStale, err := repo.IsTripStillStale(ctx, oldSnapshot, time.Minute)
+	if err != nil || !stillStale {
+		t.Fatalf("trip should be stale before position: stale=%v err=%v", stillStale, err)
 	}
 
 	uc := save.New(repo, manager, func() time.Time { return time.Now().UTC() })
@@ -65,6 +75,10 @@ func TestPositionStorageAndStaleSelection(t *testing.T) {
 	}
 	if callbacks != 1 {
 		t.Fatalf("successful save callbacks = %d", callbacks)
+	}
+	stillStale, err = repo.IsTripStillStale(ctx, oldSnapshot, time.Minute)
+	if err != nil || stillStale {
+		t.Fatalf("old scan snapshot remained stale after position: stale=%v err=%v", stillStale, err)
 	}
 	older := newer.Add(-time.Hour)
 	if _, err := uc.Execute(ctx, save.Input{TripID: old.ID, Latitude: 60, Longitude: 31, RecordedAt: older}); err != nil {
