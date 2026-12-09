@@ -37,9 +37,16 @@ func TestHTTPPostgresTraceIncludesTransaction(t *testing.T) {
 		}
 	}()
 	cfg := config.Config{
+		GRPCAddr:             ":9091",
+		BrokerBrokers:        "127.0.0.1:1",
+		TripEventsTopic:      "test.events",
+		TripCommandsTopic:    "test.commands",
+		TripCommandsDLQTopic: "test.commands.dlq",
+		ConsumerGroup:        "test-observability",
+
 		DatabaseURL: os.Getenv("DATABASE_URL"), DatabaseMaxConns: 2,
 		DatabaseConnectTimeout: 5 * time.Second, DatabaseQueryTimeout: 5 * time.Second, DatabaseMaxConnLifetime: time.Minute,
-		PositionQueueSize: 10, PositionWorkers: 1, PositionCheckInterval: time.Minute, PositionStaleAfter: time.Minute, PushHTTPURL: "http://localhost:8090", PushRequestTimeout: time.Second,
+		PositionQueueSize: 10, PositionWorkers: 1, PositionCheckInterval: time.Minute, PositionStaleAfter: time.Minute, PushGRPCAddr: "127.0.0.1:9095", PushRequestTimeout: time.Second,
 	}
 	app, err := container.New(t.Context(), cfg, telemetry.NewLogger(io.Discard, 0), &telemetry.Providers{Traces: tp, Metrics: mp})
 	if err != nil {

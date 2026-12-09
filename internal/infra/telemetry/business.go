@@ -46,8 +46,7 @@ type Create struct {
 func (u Create) Execute(ctx context.Context, input create.Input) (*trip.Trip, error) {
 	value, err := u.Next.Execute(ctx, input)
 	if err == nil {
-		u.Signals.created.Add(ctx, 1)
-		u.Signals.logger.InfoContext(ctx, "trip created", "trip_id", value.ID())
+		u.Signals.RecordCreated(ctx, value)
 	}
 	return value, err
 }
@@ -119,4 +118,9 @@ func (b *Business) UnregisterActiveTrips() {
 			"error", err,
 		)
 	}
+}
+
+func (b *Business) RecordCreated(ctx context.Context, value *trip.Trip) {
+	b.created.Add(ctx, 1)
+	b.logger.InfoContext(ctx, "trip created", "trip_id", value.ID())
 }
