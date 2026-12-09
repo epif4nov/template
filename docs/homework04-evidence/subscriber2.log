@@ -1,0 +1,18 @@
+{
+  "id": "27",
+  "tripId": "916a1947-9a10-4851-8d3d-bdff2e21010f",
+  "coordinates": {
+    "latitude": 56.5,
+    "longitude": 60.5
+  },
+  "recordedAt": "2026-12-09T17:13:00Z"
+}
+{
+  "id": "28",
+  "tripId": "916a1947-9a10-4851-8d3d-bdff2e21010f",
+  "coordinates": {
+    "latitude": 56.8,
+    "longitude": 60.8
+  },
+  "recordedAt": "2026-12-09T17:13:01Z"
+}

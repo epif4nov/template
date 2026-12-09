@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,10 +11,19 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/epif4nov/template/internal/config"
+	"github.com/epif4nov/template/internal/consumer/tripcommands"
 	pushgateway "github.com/epif4nov/template/internal/gateway/push"
 	api "github.com/epif4nov/template/internal/generated"
+	pb "github.com/epif4nov/template/internal/generated/trip/v1"
+	grpcmiddleware "github.com/epif4nov/template/internal/grpc"
+	tripgrpc "github.com/epif4nov/template/internal/grpc/trip"
+	"github.com/epif4nov/template/internal/grpc/trip/watch"
 	"github.com/epif4nov/template/internal/http/middleware"
 	"github.com/epif4nov/template/internal/http/response"
 	createhandler "github.com/epif4nov/template/internal/http/trip/create"
@@ -21,6 +31,7 @@ import (
 	gethandler "github.com/epif4nov/template/internal/http/trip/get"
 	listpositionhandler "github.com/epif4nov/template/internal/http/trip/positions/list"
 	savepositionhandler "github.com/epif4nov/template/internal/http/trip/positions/save"
+	"github.com/epif4nov/template/internal/infra/kafka"
 	"github.com/epif4nov/template/internal/infra/postgres/transaction"
 	"github.com/epif4nov/template/internal/infra/telemetry"
 	repository "github.com/epif4nov/template/internal/repository/trip"
@@ -33,6 +44,14 @@ import (
 )
 
 type Container struct {
+	positionHub *watch.Hub
+	consumer    *kafka.Consumer
+
+	producer *kafka.Producer
+
+	GRPCServer *grpc.Server
+	GRPCHealth *health.Server
+
 	pool            *pgxpool.Pool
 	business        *telemetry.Business
 	Handler         http.Handler
@@ -41,6 +60,15 @@ type Container struct {
 }
 
 func (c *Container) Close() {
+	c.ClosePositionStreams()
+	if c.consumer != nil {
+		c.consumer.Close()
+	}
+
+	if c.producer != nil {
+		c.producer.Close()
+	}
+
 	if c.business != nil {
 		c.business.UnregisterActiveTrips()
 	}
@@ -52,6 +80,13 @@ func (c *Container) Close() {
 }
 
 func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *telemetry.Providers) (*Container, error) {
+	interceptors, err := grpcmiddleware.New(
+		logger, signals.Traces, signals.Metrics,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create grpc middleware: %w", err)
+	}
+
 	pgTracer, err := telemetry.NewPostgres(signals.Traces, signals.Metrics)
 	if err != nil {
 		return nil, err
@@ -137,8 +172,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 	}
 
 	pushGateway, err := pushgateway.New(
-		cfg.PushHTTPURL,
+		cfg.PushGRPCAddr,
 		cfg.PushRequestTimeout,
+		logger,
+		signals.Traces,
+		signals.Metrics,
 	)
 	if err != nil {
 		business.UnregisterActiveTrips()
@@ -194,34 +232,133 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 		workerPool,
 	)
 
+	positionHub := watch.NewHub(16)
 	savePositionUseCase := saveposition.New(repo, tx, now)
 	savePositionUseCase.SetOnSaved(func(ctx context.Context, id uuid.UUID) {
 		positionQueue.Cancel(id)
 		positionSignals.Saved(ctx)
 	})
 
-	handler := &handlers{
-		create: createhandler.New(telemetry.Create{Next: create.New(repo, tx, now), Signals: business}, cfg.DatabaseQueryTimeout, logger),
-		get:    gethandler.New(get.New(repo), cfg.DatabaseQueryTimeout, logger),
-		finish: finishhandler.New(telemetry.Finish{Next: finish.New(repo, tx, now), Signals: business}, cfg.DatabaseQueryTimeout, logger),
-		pool:   pool, timeout: cfg.DatabaseQueryTimeout,
-		savePosition: savepositionhandler.New(
-			savePositionUseCase,
-			cfg.DatabaseQueryTimeout,
-			logger,
-		),
+	streamingSaveUseCase := watch.Save{
+		Next: savePositionUseCase,
+		Hub:  positionHub,
+	}
 
+	producer, err := kafka.NewProducer(
+		cfg.BrokerBrokers,
+		cfg.TripEventsTopic,
+		logger,
+		signals.Traces,
+		signals.Metrics,
+	)
+	if err != nil {
+		pushGateway.Close()
+		business.UnregisterActiveTrips()
+		pool.Close()
+		return nil, fmt.Errorf("create kafka producer: %w", err)
+	}
+
+	createUseCase := telemetry.Create{
+		Next:    create.New(repo, tx, now),
+		Signals: business,
+	}
+	getUseCase := get.New(repo)
+	finishBusinessUseCase := telemetry.Finish{
+		Next:    finish.New(repo, tx, now),
+		Signals: business,
+	}
+	finishUseCase := kafka.Finish{
+		Next: watch.Finish{
+			Next: finishBusinessUseCase,
+			Hub:  positionHub,
+		},
+		Publisher: producer,
+	}
+
+	listPositionsUseCase := listposition.New(repo)
+
+	handler := &handlers{
+		create: createhandler.New(
+			createUseCase, cfg.DatabaseQueryTimeout, logger,
+		),
+		get: gethandler.New(
+			getUseCase, cfg.DatabaseQueryTimeout, logger,
+		),
+		finish: finishhandler.New(
+			finishUseCase, cfg.DatabaseQueryTimeout, logger,
+		),
+		pool:    pool,
+		timeout: cfg.DatabaseQueryTimeout,
+		savePosition: savepositionhandler.New(
+			streamingSaveUseCase, cfg.DatabaseQueryTimeout, logger,
+		),
 		listPositions: listpositionhandler.New(
-			listposition.New(repo),
-			cfg.DatabaseQueryTimeout,
-			logger,
+			listPositionsUseCase, cfg.DatabaseQueryTimeout, logger,
 		),
 	}
+
+	grpcServer := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(interceptors...),
+	)
+
+	pb.RegisterTripServiceServer(grpcServer, tripgrpc.New(positionHub,
+		logger,
+		createUseCase.Execute,
+		getUseCase.Execute,
+		finishUseCase.Execute,
+		streamingSaveUseCase.Execute,
+		listPositionsUseCase.Execute,
+	))
+
+	grpcHealth := health.NewServer()
+	healthpb.RegisterHealthServer(grpcServer, grpcHealth)
+	grpcHealth.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	grpcHealth.SetServingStatus(
+		"tripgo.trip.v1.TripService",
+		healthpb.HealthCheckResponse_SERVING,
+	)
+
+	reflection.Register(grpcServer)
+
+	commandHandler := tripcommands.New(
+		pool,
+		tx,
+		createUseCase.Next.Execute,
+		business.RecordCreated,
+	)
+
+	consumer, err := kafka.NewConsumer(
+		cfg.BrokerBrokers,
+		cfg.TripCommandsTopic,
+		cfg.ConsumerGroup,
+		cfg.TripCommandsDLQTopic,
+		commandHandler,
+		producer,
+		logger,
+		signals.Traces,
+		signals.Metrics,
+	)
+	if err != nil {
+		producer.Close()
+		pushGateway.Close()
+		business.UnregisterActiveTrips()
+		pool.Close()
+		return nil, fmt.Errorf("create consumer: %w", err)
+	}
+
 	router := chi.NewRouter()
 	api.HandlerWithOptions(handler, api.ChiServerOptions{BaseRouter: router, ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
 		response.Problem(w, 400, "invalid_request", "Invalid request", err.Error())
 	}})
 	return &Container{
+		positionHub: positionHub,
+		consumer:    consumer,
+
+		producer: producer,
+
+		GRPCServer: grpcServer,
+		GRPCHealth: grpcHealth,
+
 		pool:            pool,
 		business:        business,
 		Handler:         mw.Wrap(router),
@@ -285,8 +422,24 @@ func (h *handlers) Ready(w http.ResponseWriter, r *http.Request) {
 
 func (c *Container) Start(ctx context.Context) {
 	c.positionService.Start(ctx)
+	if c.consumer != nil {
+		c.consumer.Start(ctx)
+	}
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
-	return c.positionService.Shutdown(ctx)
+	var consumerErr error
+	if c.consumer != nil {
+		consumerErr = c.consumer.Stop(ctx)
+	}
+	return errors.Join(
+		consumerErr,
+		c.positionService.Shutdown(ctx),
+	)
+}
+
+func (c *Container) ClosePositionStreams() {
+	if c.positionHub != nil {
+		c.positionHub.Close()
+	}
 }
