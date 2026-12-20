@@ -84,24 +84,14 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 		logger, signals.Traces, signals.Metrics,
 	)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create grpc middleware: %w", err)
 	}
 
 	streamInterceptors, err := grpcmiddleware.NewStream(
 		logger, signals.Traces, signals.Metrics,
 	)
 	if err != nil {
-		return nil, err
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf(
-			"create grpc stream middleware: %w", err,
-		)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("create grpc middleware: %w", err)
+		return nil, fmt.Errorf("create grpc stream middleware: %w", err)
 	}
 
 	pgTracer, err := telemetry.NewPostgres(signals.Traces, signals.Metrics)
