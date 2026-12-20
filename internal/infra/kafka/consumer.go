@@ -285,25 +285,36 @@ func (c *Consumer) process(
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "command failed")
 
-		c.logger.ErrorContext(ctx,
+		processingErr := err
+
+		dlqRecord := DLQRecord(
+			c.dlq, record, "processing_error", processingErr,
+		)
+
+		publishErr := c.producer.Publish(
+			context.WithoutCancel(ctx),
+			dlqRecord,
+		)
+
+		if publishErr != nil {
+			c.logger.ErrorContext(ctx,
+				"failed to publish command to DLQ",
+				"topic", record.Topic,
+				"partition", record.Partition,
+				"offset", record.Offset,
+				"processing_error", processingErr,
+				"publish_error", publishErr,
+			)
+			return publishErr
+		}
+
+		c.logger.InfoContext(ctx,
 			"command sent to DLQ",
 			"topic", record.Topic,
 			"partition", record.Partition,
 			"offset", record.Offset,
-			"error", err,
+			"error", processingErr,
 		)
-
-		dlqRecord := DLQRecord(
-			c.dlq, record, "processing_error", err,
-		)
-
-		err = c.producer.Publish(
-			context.WithoutCancel(ctx),
-			dlqRecord,
-		)
-		if err != nil {
-			return err
-		}
 
 		result = "dlq"
 	}

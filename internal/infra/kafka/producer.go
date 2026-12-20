@@ -114,7 +114,22 @@ func (p *Producer) Publish(
 
 	start := time.Now()
 
-	err := p.client.ProduceSync(ctx, record).FirstErr()
+	result := make(chan error, 1)
+
+	p.client.Produce(ctx, record, func(
+		_ *kgo.Record,
+		err error,
+	) {
+		result <- err
+	})
+
+	var err error
+
+	select {
+	case err = <-result:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 
 	p.duration.Record(
 		ctx, time.Since(start).Seconds(),

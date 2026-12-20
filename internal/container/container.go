@@ -84,6 +84,23 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 		logger, signals.Traces, signals.Metrics,
 	)
 	if err != nil {
+		return nil, err
+	}
+
+	streamInterceptors, err := grpcmiddleware.NewStream(
+		logger, signals.Traces, signals.Metrics,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf(
+			"create grpc stream middleware: %w", err,
+		)
+	}
+
+	if err != nil {
 		return nil, fmt.Errorf("create grpc middleware: %w", err)
 	}
 
@@ -299,6 +316,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, signals *t
 
 	grpcServer := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(interceptors...),
+		grpc.ChainStreamInterceptor(streamInterceptors...),
 	)
 
 	pb.RegisterTripServiceServer(grpcServer, tripgrpc.New(positionHub,
