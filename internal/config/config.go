@@ -8,6 +8,12 @@ import (
 )
 
 type Config struct {
+	BrokerBrokers         string
+	TripEventsTopic       string
+	TripCommandsTopic     string
+	TripCommandsDLQTopic  string
+	ConsumerGroup         string
+	GRPCAddr              string
 	HTTPAddr              string
 	HTTPReadTimeout       time.Duration
 	HTTPReadHeaderTimeout time.Duration
@@ -30,13 +36,17 @@ type Config struct {
 	PositionStaleAfter time.Duration
 	PositionWorkers    int
 	PositionQueueSize  int
-	PushHTTPURL        string
+	PushGRPCAddr       string
 	PushRequestTimeout time.Duration
 }
 
 func Load() (Config, error) {
 	var cfg Config
 	var err error
+
+	if cfg.GRPCAddr, err = required("GRPC_ADDR"); err != nil {
+		return cfg, err
+	}
 
 	if cfg.HTTPAddr, err = required("HTTP_ADDR"); err != nil {
 		return cfg, err
@@ -123,10 +133,14 @@ func Load() (Config, error) {
 	if cfg.PositionQueueSize, err = positiveInt("POSITION_QUEUE_SIZE"); err != nil {
 		return cfg, err
 	}
-	if cfg.PushHTTPURL, err = required("PUSH_HTTP_URL"); err != nil {
+	if cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR"); err != nil {
 		return cfg, err
 	}
 	if cfg.PushRequestTimeout, err = duration("PUSH_REQUEST_TIMEOUT"); err != nil {
+		return cfg, err
+	}
+
+	if err := loadKafkaConfig(&cfg); err != nil {
 		return cfg, err
 	}
 
@@ -178,4 +192,27 @@ func positiveInt(key string) (int, error) {
 		return 0, fmt.Errorf("%s must be positive", key)
 	}
 	return int(value), nil
+}
+
+func loadKafkaConfig(cfg *Config) error {
+	fields := []struct {
+		name   string
+		target *string
+	}{
+		{"BROKER_BROKERS", &cfg.BrokerBrokers},
+		{"TRIP_EVENTS_TOPIC", &cfg.TripEventsTopic},
+		{"TRIP_COMMANDS_TOPIC", &cfg.TripCommandsTopic},
+		{"TRIP_COMMANDS_DLQ_TOPIC", &cfg.TripCommandsDLQTopic},
+		{"CONSUMER_GROUP", &cfg.ConsumerGroup},
+	}
+
+	for _, field := range fields {
+		value, err := required(field.name)
+		if err != nil {
+			return err
+		}
+		*field.target = value
+	}
+
+	return nil
 }

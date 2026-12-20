@@ -1,6 +1,6 @@
 # TripGo — сервис поездок
 
-Учебный проект курса **«Разработка микросервисов на Go»**. В одном репозитории выполняются пять последовательных лабораторных работ. Текущая ветка — `homework/03`: координаты поездки, очередь запросов и worker pool поверх работающих лабораторных работ № 1 и № 2.
+Учебный проект курса **«Разработка микросервисов на Go»**. В одном репозитории выполняются пять последовательных лабораторных работ. Текущая ветка — `homework/04`: gRPC и асинхронное взаимодействие через Kafka поверх лабораторных работ № 1–3.
 
 ## Реализовано в лабораторной работе № 1
 
@@ -14,19 +14,19 @@
 
 ## Требования
 
-- Go **1.27.1+** (проект проверялся с Go 1.27.3).
+- Go **1.27.1+** (HW04 проверялась с Go 1.27.4).
 - Docker Desktop с включённой интеграцией WSL 2 (при запуске в WSL).
 - Установленная утилита `tripgoctl` и доступный Docker daemon.
 - `make` и Bash; для ручных HTTP-проверок — `curl`, для демонстрационного сценария — `jq`.
 
-Локальную инфраструктуру предоставляет [`tripgoctl`](https://github.com/course-go-autumn-2026/course-infra). Для третьей работы окружение включает PostgreSQL, observability и Push Service.
+Локальную инфраструктуру предоставляет [`tripgoctl`](https://github.com/course-go-autumn-2026/course-infra). Для четвёртой работы окружение включает PostgreSQL, observability, Push Service и Redpanda.
 
 ## Запуск из чистого клона
 
 ```bash
 git clone https://github.com/epif4nov/template.git
 cd template
-git switch homework/03
+git switch homework/04
 
 # Первоначальная настройка кластера (один раз на машине)
 tripgoctl cluster start
@@ -107,7 +107,7 @@ make migrate-down    # откатить последнюю миграцию
 ## Генерация, сборка и тестирование
 
 ```bash
-make generate        # OpenAPI и gomock через go:generate
+make generate        # OpenAPI, Protobuf, gRPC и gomock
 make build           # go build ./...
 make test            # unit-тесты с -race -count=2 и покрытие domain/usecase
 make lint            # установленный golangci-lint v2
@@ -226,10 +226,7 @@ otelpgx подключён к ConnConfig пула и работает также
 Реализованы пять обязательных метрик: `http.server.request.duration` и
 `db.client.operation.duration` в секундах, `http.server.active_requests`
 (UpDownCounter), `tripgo.trips.created` и `tripgo.trips.completed` (Counter).
-Дублирующие HTTP-метрики otelhttp отключены. Необязательная
-`tripgo.trips.active` пока отсутствует: корректный общий Gauge должен читать
-состояние PostgreSQL, а разность счётчиков процесса не учитывает перезапуски и
-другие экземпляры сервиса.
+Дублирующие HTTP-метрики otelhttp отключены. Метрика `tripgo.trips.active` читает актуальное количество активных поездок из PostgreSQL.
 
 Установка проверенной версии линтера в пользовательский каталог:
 
@@ -349,15 +346,15 @@ go build и diff --check прошли. Покрытие domain/trip — 97,8%, �
 | `POSITION_STALE_AFTER` | `60s` | Время без координат до запроса |
 | `POSITION_WORKERS` | `4` | Число постоянных воркеров |
 | `POSITION_QUEUE_SIZE` | `100` | Ёмкость буферизованного канала |
-| `PUSH_HTTP_URL` | `http://localhost:8090` | Базовый адрес Push Service; в рабочем `.env` подставляется `tripgoctl connect` |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | Дедлайн одного HTTP-запроса к Push Service |
+| `PUSH_GRPC_ADDR` | `localhost:9095` | gRPC-адрес Push Service; в рабочем `.env` подставляется `tripgoctl connect` |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | Дедлайн одного gRPC-вызова Push Service |
 | `SHUTDOWN_TIMEOUT` | `10s` | Общий бюджет остановки HTTP, сканера, воркеров и телеметрии |
 
 `POST /api/v1/trips/{tripId}/positions` проверяет координаты и `recorded_at`, сохраняет точку и обновляет `last_position_at` в одной транзакции. В SQL используется `GREATEST`, поэтому опоздавшая координата не уменьшает это поле. После успешного коммита ожидающая задача отменяется. Перед Push воркер повторно проверяет состояние поездки в БД с `DATABASE_QUERY_TIMEOUT`, чтобы не отправить запрос по устаревшему снимку сканера. `GET /api/v1/trips/{tripId}/positions` отдаёт `{ "positions": [] }` для пустого маршрута и сортирует точки по `recorded_at, id`. `GET /api/v1/trips/{tripId}` включает `last_position_at`, когда координата уже была получена.
 
 Очередь не блокирует сканер. Если она заполнена, новая задача пропускается с логом `Warn` и метрикой `tripgo.stale_checks{result="dropped"}`. Дедупликация хранит поколение задачи под `sync.Mutex`: повторный тик не добавляет дубликат, а завершение старой отменённой задачи не удаляет новую. Поездка без ответа снова попадает в SQL-выборку на следующем тике; отдельного таймера, ретраев и rate limiter нет.
 
-При `SIGINT`/`SIGTERM` HTTP-сервер сначала завершает текущие запросы, затем останавливается сканер, закрывается очередь и воркеры дорабатывают её в пределах оставшегося общего дедлайна. При истечении бюджета контекст Push-запросов отменяется, Shutdown возвращает ошибку без ожидания зависшего компонента, а сторожевой таймер завершает процесс и пишет в лог этап остановки. Затем закрываются HTTP-соединения, PostgreSQL и OTLP SDK.
+При `SIGINT`/`SIGTERM` HTTP-сервер сначала завершает текущие запросы, затем останавливается сканер, закрывается очередь и воркеры дорабатывают её в пределах оставшегося общего дедлайна. При истечении бюджета контекст Push-запросов отменяется, Shutdown возвращает ошибку без ожидания зависшего компонента, а сторожевой таймер завершает процесс и пишет в лог этап остановки. Затем закрываются соединения Push Service, PostgreSQL и OTLP SDK.
 
 ```bash
 tripgoctl environment start
@@ -377,3 +374,210 @@ curl -fsS -X POST "$PUSH_HTTP_URL/admin/behaviour" -H 'Content-Type: application
 ```
 
 План выборки проверен через `EXPLAIN (ANALYZE, BUFFERS)` на 5001 строке. Для воспроизведения используйте SQL из описания PR; тестовые 5000 строк добавляются внутри транзакции, которая завершается `ROLLBACK`.
+
+## Лабораторная работа № 4. gRPC и события
+
+HTTP и gRPC используют общие экземпляры usecase.
+Бизнес-правила и работа с PostgreSQL не дублируются.
+
+### Конфигурация
+
+| Переменная | Назначение |
+|---|---|
+| GRPC_ADDR | Адрес gRPC-сервера, по умолчанию :9091 |
+| PUSH_GRPC_ADDR | Адрес gRPC Push Service |
+| PUSH_REQUEST_TIMEOUT | Таймаут вызова Push Service |
+| BROKER_BROKERS | Адреса Kafka-брокеров |
+| TRIP_EVENTS_TOPIC | trip.events.v1 |
+| TRIP_COMMANDS_TOPIC | trip.commands.v1 |
+| TRIP_COMMANDS_DLQ_TOPIC | trip.commands.v1.dlq |
+| CONSUMER_GROUP | trip-service |
+
+Локальные адреса инфраструктуры предоставляет tripgoctl connect.
+Для генерации protobuf требуется установленный protoc.
+Версии Go-генераторов закреплены в go.mod.
+
+### gRPC API
+
+Сервис: tripgo.trip.v1.TripService.
+
+| RPC | Назначение |
+|---|---|
+| CreateTrip | Создание поездки |
+| GetTrip | Получение поездки |
+| FinishTrip | Завершение поездки |
+| AddPosition | Сохранение координаты |
+| ListPositions | Получение маршрута |
+| WatchTripPositions | Подписка на новые координаты (server-streaming) |
+
+Поддерживаются health check, reflection, recovery, логирование,
+трассировка и метрики вызовов.
+
+| Доменная ошибка | gRPC | HTTP |
+|---|---|---|
+| Ошибка валидации | INVALID_ARGUMENT | 400 |
+| ErrTripNotFound | NOT_FOUND | 404 |
+| ErrTripCompleted | FAILED_PRECONDITION | 409 |
+| ErrDriverBusy | ALREADY_EXISTS | 409 |
+| Прочие ошибки | INTERNAL | 500 |
+
+Проверка:
+
+    grpcurl -plaintext localhost:9091 list
+    grpcurl -plaintext -d '{}' localhost:9091 grpc.health.v1.Health/Check
+
+### Push Service
+
+HTTP-реализация гейтвея заменена на gRPC.
+Интерфейс RequestPosition, usecase и пул воркеров сохранены.
+Соединение создаётся один раз и переиспользуется.
+Вызовы ограничены PUSH_REQUEST_TIMEOUT.
+
+UNAVAILABLE, DEADLINE_EXCEEDED и RESOURCE_EXHAUSTED
+различаются в логах и метриках по gRPC-коду.
+
+### Kafka
+
+| Топик | Ключ | Назначение |
+|---|---|---|
+| trip.events.v1 | trip_id | Событие trip.completed |
+| trip.commands.v1 | driver_id | Команда создания поездки |
+| trip.commands.v1.dlq | Исходный ключ | Необработанные команды |
+
+Формат сообщений — JSON, временные метки — UTC/RFC3339.
+
+Заголовки событий: event_type, event_id, content-type.
+Заголовок команд: content-type.
+Для передачи контекста трассировки используется W3C TraceContext.
+
+Ключ driver_id сохраняет порядок команд по одному водителю
+в пределах партиции. Ключ trip_id группирует события поездки.
+
+### Producer
+
+После успешного завершения транзакции PostgreSQL общий декоратор
+Finish публикует TripCompletedEvent.
+
+Ошибка публикации логируется на уровне Error и учитывается
+в tripgo.events.published с result=error.
+Уже завершённая поездка не откатывается.
+
+Ограничение: событие может потеряться при падении процесса между
+COMMIT PostgreSQL и публикацией, а также при недоступности брокера.
+Атомарности между PostgreSQL и Kafka нет.
+Решение этой проблемы — transactional outbox в следующей работе.
+
+### Consumer и идемпотентность
+
+Consumer работает с гарантией at-least-once.
+Автоматический коммит отключён.
+
+1. Получение и декодирование JSON.
+2. Проверка обязательных полей.
+3. Транзакционная advisory-блокировка по command_id.
+4. Проверка processed_commands.
+5. Если команда новая, вызов общего Create UseCase.
+6. Запись command_id и trip_id в processed_commands.
+7. COMMIT транзакции PostgreSQL.
+8. Ручное подтверждение offset.
+
+Повтор команды возвращает результат duplicate, не создавая поездку.
+
+Партиции обрабатываются независимо, с ограничением до четырёх
+одновременных обработчиков. Внутри партиции сохраняется порядок.
+
+### DLQ и обработка ошибок
+
+Необрабатываемая команда публикуется в trip.commands.v1.dlq.
+Исходные ключ и тело сохраняются.
+
+Дополнительные заголовки:
+
+- dlq.reason
+- dlq.error
+- dlq.original_topic
+- dlq.original_partition
+- dlq.original_offset
+- dlq.occurred_at
+
+После успешной публикации в DLQ offset подтверждается.
+Если публикация в DLQ не удалась, offset не подтверждается.
+Повторной бизнес-обработки перед отправкой в DLQ нет.
+
+### Observability
+
+- rpc.server.duration
+- rpc.client.duration
+- messaging.publish.duration
+- tripgo.events.published
+- tripgo.commands.consumed
+- tripgo.consumer.lag
+
+Результаты обработки команд: ok, duplicate, dlq.
+Результаты публикации событий: ok, error.
+
+### Graceful shutdown
+
+При SIGINT/SIGTERM останавливаются HTTP и gRPC.
+Используется GracefulStop с принудительной остановкой
+при истечении общего дедлайна.
+
+Consumer прекращает получение новых сообщений, завершает текущую
+обработку и подтверждает обработанные offsets.
+Затем останавливаются сканер и воркеры, закрываются соединения
+с Kafka, Push Service, PostgreSQL и провайдеры телеметрии.
+
+### Тестирование
+
+    make generate
+    make lint
+    make test
+    make test-integration
+    make build
+    git diff --check
+
+Интеграционный тест Kafka использует реальный брокер Redpanda
+и PostgreSQL, отдельные временные топики и consumer group.
+
+Проверены создание поездки, повторная команда, DLQ,
+публикация trip.completed и отсутствие второй поездки.
+
+Задание:
+https://github.com/course-go-autumn-2026/course/tree/main/homework/tasks/04-grpc-and-events
+
+### Server-streaming WatchTripPositions (задание со звёздочкой)
+
+Метод WatchTripPositions позволяет подписаться на новые
+координаты активной поездки через gRPC.
+
+Реализовано:
+
+- несколько подписчиков одной поездки;
+- индивидуальный буфер на 16 координат для каждого клиента;
+- неблокирующая рассылка после успешного сохранения в PostgreSQL;
+- получение координат независимо от транспорта сохранения;
+- отключение медленного подписчика с RESOURCE_EXHAUSTED;
+- удаление подписки при отключении клиента;
+- закрытие потоков после завершения поездки;
+- закрытие подписок перед GracefulStop;
+- ограниченный набор блокировок для согласования Save и Finish.
+
+Пример подписки:
+
+    grpcurl -plaintext \
+      -d '{"trip_id":"UUID_АКТИВНОЙ_ПОЕЗДКИ"}' \
+      localhost:9091 tripgo.trip.v1.TripService/WatchTripPositions
+
+Автоматические тесты проверяют менеджер подписок и реальные
+gRPC-потоки через bufconn, включая заблокированную отправку
+медленному клиенту.
+
+Race Detector и goleak успешно пройдены.
+Streaming-тесты успешно выполнены десять раз подряд.
+
+При ручной проверке на реальном PostgreSQL 09.12.2026
+два одновременных подписчика получили обе координаты,
+отправленные через HTTP и gRPC. После завершения поездки
+оба потока автоматически закрылись с успешным статусом.
+
+Оба дополнительных задания лабораторной работы 4 реализованы.
