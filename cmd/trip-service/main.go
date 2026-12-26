@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -81,6 +82,12 @@ func run() error {
 		IdleTimeout:       cfg.HTTPIdleTimeout,
 	}
 
+	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen grpc: %w", err)
+	}
+	defer grpcListener.Close()
+
 	app.Start(context.Background())
 	logger.Info("service started")
 	// Обрабатываем сигналы остановки.
@@ -91,7 +98,14 @@ func run() error {
 	)
 	defer stop()
 
-	serverErrors := make(chan error, 1)
+	serverErrors := make(chan error, 2)
+
+	go func() {
+		logger.Info("gRPC server starting", "address", cfg.GRPCAddr)
+		if err := app.GRPCServer.Serve(grpcListener); err != nil {
+			serverErrors <- fmt.Errorf("grpc server: %w", err)
+		}
+	}()
 
 	go func() {
 		logger.Info("HTTP server starting", "address", cfg.HTTPAddr)
@@ -107,12 +121,12 @@ func run() error {
 	case <-signalCtx.Done():
 		logger.Info("shutdown signal received")
 	case serveErr = <-serverErrors:
-		logger.Error("HTTP server failed", "error", serveErr)
+		logger.Error("server failed", "error", serveErr)
 	}
 
 	// Один дедлайн для всех компонентов.
 	shutdownDeadline = time.Now().Add(cfg.ShutdownTimeout)
-	shutdownStage.Store("HTTP server")
+	shutdownStage.Store("HTTP and gRPC servers")
 	watchdog = time.AfterFunc(cfg.ShutdownTimeout, func() {
 		logger.Error("shutdown deadline exceeded; forcing exit", "component", shutdownStage.Load())
 		os.Exit(1)
@@ -127,12 +141,32 @@ func run() error {
 	// Сначала прекращаем принимать HTTP-запросы.
 	var shutdownErr error
 
+	app.ClosePositionStreams()
+	app.GRPCHealth.Shutdown()
+
+	grpcDone := make(chan struct{})
+	go func() {
+		app.GRPCServer.GracefulStop()
+		close(grpcDone)
+	}()
+
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		_ = server.Close()
 		shutdownErr = fmt.Errorf("HTTP shutdown: %w", err)
 	}
 
 	// Затем останавливаем сканер, очередь и воркеров.
+	select {
+	case <-grpcDone:
+		logger.Info("gRPC server stopped")
+	case <-shutdownCtx.Done():
+		app.GRPCServer.Stop()
+		shutdownErr = errors.Join(
+			shutdownErr,
+			fmt.Errorf("grpc shutdown: %w", shutdownCtx.Err()),
+		)
+	}
+
 	shutdownStage.Store("position service")
 	if err := app.Shutdown(shutdownCtx); err != nil {
 		shutdownErr = errors.Join(

@@ -35,10 +35,33 @@ test:
 
 test-integration:
 	@set -e; set -a; if [[ -f .env ]]; then source .env; fi; set +a; \
-	CGO_ENABLED=1 go test -race -count=2 -tags=integration ./internal/repository/trip/...
+	CGO_ENABLED=1 go test -race -count=2 -tags=integration ./internal/repository/trip/... ./internal/infra/kafka/...
 
 lint:
 	golangci-lint run ./...
 
 build:
 	go build -ldflags "$(GO_LDFLAGS)" ./...
+
+.PHONY: generate-proto
+
+generate: generate-proto
+
+generate-proto:
+	@set -e; \
+	bin=$$(mktemp -d); \
+	trap 'rm -rf "$$bin"' EXIT; \
+	GOBIN="$$bin" go install google.golang.org/protobuf/cmd/protoc-gen-go; \
+	GOBIN="$$bin" go install google.golang.org/grpc/cmd/protoc-gen-go-grpc; \
+	PATH="$$bin:$$PATH" protoc \
+		-I contracts/proto \
+		--go_out=internal/generated \
+		--go_opt=paths=source_relative \
+		--go_opt=Mtrip/v1/trip_service.proto=github.com/epif4nov/template/internal/generated/trip/v1 \
+		--go_opt=Mpush/v1/push.proto=github.com/epif4nov/template/internal/generated/push/v1 \
+		--go-grpc_out=internal/generated \
+		--go-grpc_opt=paths=source_relative \
+		--go-grpc_opt=Mtrip/v1/trip_service.proto=github.com/epif4nov/template/internal/generated/trip/v1 \
+		--go-grpc_opt=Mpush/v1/push.proto=github.com/epif4nov/template/internal/generated/push/v1 \
+		contracts/proto/trip/v1/trip_service.proto \
+		contracts/proto/push/v1/push.proto

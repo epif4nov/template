@@ -12,14 +12,18 @@ import (
 	usecase "github.com/epif4nov/template/internal/usecase/trip/positions/save"
 )
 
+type positionUseCase interface {
+	Execute(context.Context, usecase.Input) (*usecase.Position, error)
+}
+
 type Handler struct {
-	uc      *usecase.UseCase
+	uc      positionUseCase
 	timeout time.Duration
 	logger  *slog.Logger
 }
 
 func New(
-	uc *usecase.UseCase,
+	uc positionUseCase,
 	timeout time.Duration,
 	logger *slog.Logger,
 ) *Handler {
